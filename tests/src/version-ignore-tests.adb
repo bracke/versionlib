@@ -2948,6 +2948,215 @@ package body Version.Ignore.Tests is
          raise;
    end Tracked_File_Under_Ignored_Directory_Still_Scanned;
 
+   procedure Scoped_Builder_Precedence_And_Provenance
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      Root : constant String :=
+        Version.Temp_Fixture.Root (Version.Temp_Fixture.Test_Case (T));
+      Builder : Version.Ignore.Rule_Set_Builder :=
+        Version.Ignore.Create (Root);
+      Added : Natural;
+   begin
+      --  Add the high-precedence source first: Finish, rather than caller
+      --  insertion order, establishes the precedence contract.
+      Version.Ignore.Add_Text
+        (Builder     => Builder,
+         Text        => "!keep.tmp" & Character'Val (10)
+                        & "!build/keep.tmp" & Character'Val (10),
+         Source_Name => ".rgignore",
+         Base_Dir    => "",
+         Kind        => Version.Ignore.Rgignore_Source,
+         Precedence  => 30,
+         Rules_Added => Added);
+      Assert (Added = 2, "builder should count high-precedence rules");
+
+      declare
+         Rules : constant Version.Ignore.Ignore_Rules :=
+           Version.Ignore.Snapshot (Builder);
+      begin
+         Assert
+           (Version.Ignore.Match (Rules, "keep.tmp", False).Has_Match,
+            "a snapshot should expose rules added so far");
+      end;
+
+      Version.Ignore.Add_Text
+        (Builder     => Builder,
+         Text        => "*.tmp" & Character'Val (10)
+                        & "build/" & Character'Val (10),
+         Source_Name => ".gitignore",
+         Base_Dir    => "",
+         Kind        => Version.Ignore.Gitignore_Source,
+         Precedence  => 10,
+         Rules_Added => Added);
+      Assert (Added = 2, "builder should count root gitignore rules");
+
+      Version.Ignore.Add_Text
+        (Builder     => Builder,
+         Text        => "!nested.tmp" & Character'Val (10),
+         Source_Name => "sub/.gitignore",
+         Base_Dir    => "sub",
+         Kind        => Version.Ignore.Gitignore_Source,
+         Precedence  => 10,
+         Rules_Added => Added);
+      Assert (Added = 1, "builder should count nested rules");
+
+      declare
+         Rules       : constant Version.Ignore.Ignore_Rules :=
+           Version.Ignore.Finish (Builder);
+         Other       : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "other.tmp", False);
+         Kept        : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "keep.tmp", False);
+         Nested      : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "sub/nested.tmp", False);
+         Under_Parent : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "build/keep.tmp", False);
+      begin
+         Assert (Other.Is_Ignored, "lower-precedence root rule should ignore other files");
+         Assert
+           (Other.Source_Kind = Version.Ignore.Gitignore_Source
+            and then To_String (Other.Source_Path) = ".gitignore",
+            "direct decision should retain gitignore provenance");
+
+         Assert
+           (Kept.Has_Match and then not Kept.Is_Ignored,
+            "higher precedence should win independently of insertion order");
+         Assert
+           (Kept.Source_Kind = Version.Ignore.Rgignore_Source
+            and then To_String (Kept.Pattern) = "!keep.tmp"
+            and then Kept.Reason = Version.Ignore.Direct_Rule_Match,
+            "re-inclusion should report its effective rgignore rule");
+
+         Assert
+           (Nested.Has_Match and then not Nested.Is_Ignored
+            and then To_String (Nested.Base_Dir) = "sub",
+            "deeper scope should win within one precedence tier");
+
+         Assert
+           (Under_Parent.Is_Ignored
+            and then Under_Parent.Reason = Version.Ignore.Ignored_Parent
+            and then To_String (Under_Parent.Pattern) = "build/",
+            "an ignored parent should block a higher-precedence child negation");
+      end;
+
+      Version.Ignore.Initialize (Builder, Root);
+      declare
+         Rules : constant Version.Ignore.Ignore_Rules :=
+           Version.Ignore.Snapshot (Builder);
+      begin
+         Assert
+           (not Version.Ignore.Match (Rules, "other.tmp", False).Has_Match,
+            "initializing a builder should clear its previous rules");
+      end;
+   end Scoped_Builder_Precedence_And_Provenance;
+
+   procedure Scoped_Builder_File_Load_Results
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      Root : constant String :=
+        Version.Temp_Fixture.Root (Version.Temp_Fixture.Test_Case (T));
+      Ignore_Path : constant String := Version.Test_Support.Join (Root, ".ignore");
+      Missing_Path : constant String := Version.Test_Support.Join (Root, "missing.ignore");
+      Builder : Version.Ignore.Rule_Set_Builder :=
+        Version.Ignore.Create (Root);
+      Loaded  : Version.Ignore.Source_Load_Result;
+      Missing : Version.Ignore.Source_Load_Result;
+      Not_File : Version.Ignore.Source_Load_Result;
+   begin
+      Version.Test_Support.Write_Text_File
+        (Ignore_Path, "*.cache" & Character'Val (10));
+
+      Version.Ignore.Add_File
+        (Builder    => Builder,
+         Path       => Ignore_Path,
+         Base_Dir   => "",
+         Kind       => Version.Ignore.Ignore_Source,
+         Precedence => 20,
+         Result     => Loaded);
+      Version.Ignore.Add_File
+        (Builder    => Builder,
+         Path       => Missing_Path,
+         Base_Dir   => "",
+         Kind       => Version.Ignore.Explicit_Source,
+         Precedence => 40,
+         Result     => Missing);
+      Version.Ignore.Add_File
+        (Builder    => Builder,
+         Path       => Root,
+         Base_Dir   => "",
+         Kind       => Version.Ignore.Explicit_Source,
+         Precedence => 40,
+         Result     => Not_File);
+
+      Assert
+        (Loaded.Status = Version.Ignore.Source_Loaded
+         and then Loaded.Rules_Added = 1,
+         "ordinary ignore source should report its parsed rule count");
+      Assert
+        (Missing.Status = Version.Ignore.Source_Not_Found
+         and then Missing.Rules_Added = 0,
+         "missing ignore source should be distinguishable");
+      Assert
+        (Not_File.Status = Version.Ignore.Source_Not_Regular_File,
+         "directory ignore source should be distinguishable");
+
+      declare
+         Rules : constant Version.Ignore.Ignore_Rules :=
+           Version.Ignore.Finish (Builder);
+         Match : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "artifact.cache", False);
+      begin
+         Assert (Match.Is_Ignored, "loaded ignore file should participate in matching");
+         Assert
+           (Match.Source_Kind = Version.Ignore.Ignore_Source
+            and then To_String (Match.Source_Path) = ".ignore"
+            and then Match.Source_Line = 1,
+            "file source should preserve kind, relative name, and line");
+      end;
+   end Scoped_Builder_File_Load_Results;
+
+   procedure Explicit_Boundary_Preserves_Descendant_Rules
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      Root    : constant String :=
+        Version.Temp_Fixture.Root (Version.Temp_Fixture.Test_Case (T));
+      Builder : Version.Ignore.Rule_Set_Builder := Version.Ignore.Create (Root);
+      Added   : Natural;
+   begin
+      Version.Ignore.Add_Text
+        (Builder     => Builder,
+         Text        => "search/" & Character'Val (10)
+           & "search/vcs.txt" & Character'Val (10)
+           & "search/nested/" & Character'Val (10),
+         Source_Name => "<boundary-test>",
+         Base_Dir    => "",
+         Kind        => Version.Ignore.Gitignore_Source,
+         Precedence  => 10,
+         Rules_Added => Added);
+      declare
+         Rules   : constant Version.Ignore.Ignore_Rules := Version.Ignore.Finish (Builder);
+         Normal  : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match (Rules, "search/visible.txt", False);
+         Visible : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match_Within (Rules, "search/visible.txt", False, "search");
+         Vcs     : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match_Within (Rules, "search/vcs.txt", False, "search");
+         Nested  : constant Version.Ignore.Match_Result :=
+           Version.Ignore.Match_Within (Rules, "search/nested/file.txt", False, "search");
+      begin
+         Assert (Added = 3 and then Normal.Is_Ignored, "ordinary matching should retain boundary exclusion");
+         Assert (not Visible.Is_Ignored, "an explicit boundary should override its own exclusion");
+         Assert
+           (Vcs.Is_Ignored and then Vcs.Source_Line = 2
+            and then Vcs.Reason = Version.Ignore.Direct_Rule_Match,
+            "a direct descendant rule should retain provenance inside the boundary");
+         Assert
+           (Nested.Is_Ignored and then Nested.Source_Line = 3
+            and then Nested.Reason = Version.Ignore.Ignored_Parent,
+            "a directory below the boundary should still exclude its descendants");
+      end;
+   end Explicit_Boundary_Preserves_Descendant_Rules;
+
    overriding
    procedure Register_Tests (T : in out Test_Case) is
    begin
@@ -3051,6 +3260,18 @@ package body Version.Ignore.Tests is
         (T,
          Tracked_File_Under_Ignored_Directory_Still_Scanned'Access,
          "Ignore: tracked file under ignored directory is still scanned");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T,
+         Scoped_Builder_Precedence_And_Provenance'Access,
+         "Ignore: scoped builder precedence and provenance");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T,
+         Scoped_Builder_File_Load_Results'Access,
+         "Ignore: scoped builder file load results");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T,
+         Explicit_Boundary_Preserves_Descendant_Rules'Access,
+         "Ignore: explicit traversal boundary preserves descendant rules");
    end Register_Tests;
 
    overriding

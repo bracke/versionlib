@@ -818,7 +818,9 @@ package body Version.Ignore is
       Base_Dir    : String;
       Line        : String;
       Source_Path : String;
-      Source_Line : Natural)
+      Source_Line : Natural;
+      Source_Kind : Rule_Source_Kind := Gitignore_Source;
+      Precedence  : Integer := 0)
    is
       Text           : constant String :=
         Strip_Unescaped_Trailing_Spaces (Line);
@@ -873,6 +875,9 @@ package body Version.Ignore is
                Source_Path    => To_Unbounded_String (Source_Path),
                Source_Pattern => To_Unbounded_String (Text),
                Source_Line    => Source_Line,
+               Source_Kind    => Source_Kind,
+               Precedence     => Precedence,
+               Sequence       => Natural (Rules.Rules.Length) + 1,
                Negated        => Negated,
                Directory_Only => Directory_Only,
                Anchored       => Anchored,
@@ -914,23 +919,47 @@ package body Version.Ignore is
          return False;
    end Is_Symbolic_Link;
 
-   procedure Load_File
+   procedure Load_File_With_Result
      (Rules              : in out Ignore_Rules;
       Base_Dir           : String;
       Path               : String;
-      Skip_Symbolic_Link : Boolean := False)
+      Source_Kind        : Rule_Source_Kind;
+      Precedence         : Integer;
+      Skip_Symbolic_Link : Boolean;
+      Result             : out Source_Load_Result)
    is
-      File       : Ada.Text_IO.File_Type;
-      First_Line : Boolean := True;
-      Line_No    : Natural := 0;
-      Source     : constant String := Source_Path_Text (Rules, Path);
+      File          : Ada.Text_IO.File_Type;
+      First_Line    : Boolean := True;
+      Line_No       : Natural := 0;
+      Source        : constant String := Source_Path_Text (Rules, Path);
+      Initial_Count : constant Count_Type := Rules.Rules.Length;
+      Opened        : Boolean := False;
+
+      procedure Roll_Back is
+      begin
+         while Rules.Rules.Length > Initial_Count loop
+            Rules.Rules.Delete_Last;
+         end loop;
+      end Roll_Back;
    begin
+      Result :=
+        (Status      => Source_Not_Found,
+         Source_Path => To_Unbounded_String (Source),
+         Rules_Added => 0);
+
       if Skip_Symbolic_Link and then Is_Symbolic_Link (Path) then
+         Result.Status := Source_Skipped_Symbolic_Link;
+         return;
+      elsif not Version.Files.Exists (Path) then
+         return;
+      elsif not Version.Files.Is_Ordinary_File (Path) then
+         Result.Status := Source_Not_Regular_File;
          return;
       end if;
 
       Ada.Text_IO.Open
         (File, Ada.Text_IO.In_File, Version.Files.To_Native_Path (Path), Form => "shared=no");
+      Opened := True;
 
       while not Ada.Text_IO.End_Of_File (File) loop
          declare
@@ -943,19 +972,189 @@ package body Version.Ignore is
                Line        =>
                  (if First_Line then Strip_UTF8_BOM (Line) else Line),
                Source_Path => Source,
-               Source_Line => Line_No);
+               Source_Line => Line_No,
+               Source_Kind => Source_Kind,
+               Precedence  => Precedence);
             First_Line := False;
          end;
       end loop;
 
       Ada.Text_IO.Close (File);
+      Opened := False;
+      Result.Status := Source_Loaded;
+      Result.Rules_Added := Natural (Rules.Rules.Length - Initial_Count);
 
    exception
       when others =>
+         Roll_Back;
          if Ada.Text_IO.Is_Open (File) then
             Ada.Text_IO.Close (File);
          end if;
+         Result.Status := (if Opened then Source_Read_Failed else Source_Open_Failed);
+         Result.Rules_Added := 0;
+   end Load_File_With_Result;
+
+   procedure Load_File
+     (Rules              : in out Ignore_Rules;
+      Base_Dir           : String;
+      Path               : String;
+      Skip_Symbolic_Link : Boolean := False;
+      Source_Kind        : Rule_Source_Kind := Gitignore_Source)
+   is
+      Result : Source_Load_Result;
+   begin
+      Load_File_With_Result
+        (Rules              => Rules,
+         Base_Dir           => Base_Dir,
+         Path               => Path,
+         Source_Kind        => Source_Kind,
+         Precedence         => 0,
+         Skip_Symbolic_Link => Skip_Symbolic_Link,
+         Result             => Result);
+      if Result.Status /= Source_Loaded then
+         return;
+      end if;
    end Load_File;
+
+   function Create
+     (Root             : String;
+      Case_Insensitive : Boolean := False)
+      return Rule_Set_Builder
+   is
+   begin
+      return Result : Rule_Set_Builder do
+         Initialize (Result, Root, Case_Insensitive);
+      end return;
+   end Create;
+
+   procedure Initialize
+     (Builder          : in out Rule_Set_Builder;
+      Root             : String;
+      Case_Insensitive : Boolean := False)
+   is
+   begin
+      Builder.Rule_Set.Rules.Clear;
+      Builder.Rule_Set.Root_Path :=
+        To_Unbounded_String (Ignore_Path_Text (Root));
+      Builder.Rule_Set.Case_Insensitive := Case_Insensitive;
+   end Initialize;
+
+   procedure Add_File
+     (Builder            : in out Rule_Set_Builder;
+      Path               : String;
+      Base_Dir           : String;
+      Kind               : Rule_Source_Kind;
+      Precedence         : Integer;
+      Result             : out Source_Load_Result;
+      Skip_Symbolic_Link : Boolean := True)
+   is
+   begin
+      Load_File_With_Result
+        (Rules              => Builder.Rule_Set,
+         Base_Dir           => Ignore_Path_Text (Base_Dir),
+         Path               => Path,
+         Source_Kind        => Kind,
+         Precedence         => Precedence,
+         Skip_Symbolic_Link => Skip_Symbolic_Link,
+         Result             => Result);
+   end Add_File;
+
+   procedure Add_Text
+     (Builder     : in out Rule_Set_Builder;
+      Text        : String;
+      Source_Name : String;
+      Base_Dir    : String;
+      Kind        : Rule_Source_Kind;
+      Precedence  : Integer;
+      Rules_Added : out Natural)
+   is
+      Initial_Count : constant Count_Type := Builder.Rule_Set.Rules.Length;
+      Start         : Positive := Text'First;
+      Line_No       : Natural := 0;
+
+      procedure Emit (Line : String) is
+      begin
+         Line_No := Line_No + 1;
+         Add_Rule
+           (Rules       => Builder.Rule_Set,
+            Base_Dir    => Ignore_Path_Text (Base_Dir),
+            Line        => (if Line_No = 1 then Strip_UTF8_BOM (Line) else Line),
+            Source_Path => Source_Name,
+            Source_Line => Line_No,
+            Source_Kind => Kind,
+            Precedence  => Precedence);
+      end Emit;
+   begin
+      if Text'Length > 0 then
+         for I in Text'Range loop
+            if Text (I) = Character'Val (10) then
+               Emit (Text (Start .. I - 1));
+               Start := I + 1;
+            end if;
+         end loop;
+
+         if Start <= Text'Last then
+            Emit (Text (Start .. Text'Last));
+         end if;
+      end if;
+
+      Rules_Added := Natural (Builder.Rule_Set.Rules.Length - Initial_Count);
+   end Add_Text;
+
+   function Finish (Builder : Rule_Set_Builder) return Ignore_Rules is
+      Result  : Ignore_Rules := Builder.Rule_Set;
+      Swapped : Boolean := True;
+
+      function Scope_Depth (Item : Rule) return Natural is
+         Base  : constant String := To_String (Item.Base_Dir);
+         Depth : Natural := (if Base'Length = 0 then 0 else 1);
+      begin
+         for Ch of Base loop
+            if Ch = '/' then
+               Depth := Depth + 1;
+            end if;
+         end loop;
+         return Depth;
+      end Scope_Depth;
+
+      function Comes_After (Left, Right : Rule) return Boolean is
+      begin
+         if Left.Precedence /= Right.Precedence then
+            return Left.Precedence > Right.Precedence;
+         elsif Scope_Depth (Left) /= Scope_Depth (Right) then
+            return Scope_Depth (Left) > Scope_Depth (Right);
+         else
+            return Left.Sequence > Right.Sequence;
+         end if;
+      end Comes_After;
+   begin
+      if Result.Rules.Length < 2 then
+         return Result;
+      end if;
+
+      while Swapped loop
+         Swapped := False;
+         for I in Result.Rules.First_Index .. Result.Rules.Last_Index - 1 loop
+            declare
+               Left  : constant Rule := Result.Rules.Element (I);
+               Right : constant Rule := Result.Rules.Element (I + 1);
+            begin
+               if Comes_After (Left, Right) then
+                  Result.Rules.Replace_Element (I, Right);
+                  Result.Rules.Replace_Element (I + 1, Left);
+                  Swapped := True;
+               end if;
+            end;
+         end loop;
+      end loop;
+
+      return Result;
+   end Finish;
+
+   function Snapshot (Builder : Rule_Set_Builder) return Ignore_Rules is
+   begin
+      return Finish (Builder);
+   end Snapshot;
 
    function Decode_Config_Path_Value (Text : String) return String is
       Value  : constant String := Version.Config.Trim (Text);
@@ -2314,7 +2513,11 @@ package body Version.Ignore is
             else Default_Core_Excludes_File_Path);
       begin
          if Path'Length > 0 and then Version.Files.Is_Ordinary_File (Path) then
-            Load_File (Rules => Rules, Base_Dir => "", Path => Path);
+            Load_File
+              (Rules       => Rules,
+               Base_Dir    => "",
+               Path        => Path,
+               Source_Kind => Global_Exclude_Source);
          end if;
       end;
    end Load_Core_Excludes_File;
@@ -2325,9 +2528,32 @@ package body Version.Ignore is
       Path : constant String := Version.Files.Join (Git_Dir, "info/exclude");
    begin
       if Version.Files.Is_Ordinary_File (Path) then
-         Load_File (Rules => Rules, Base_Dir => "", Path => Path);
+         Load_File
+           (Rules       => Rules,
+            Base_Dir    => "",
+            Path        => Path,
+            Source_Kind => Repository_Exclude_Source);
       end if;
    end Load_Info_Exclude;
+
+   procedure Add_Repository_Excludes
+     (Builder : in out Rule_Set_Builder;
+      Root    : String)
+   is
+      Git : constant String := Version.Repository.Resolve_Git_Dir (Root);
+   begin
+      if Git'Length > 0 then
+         declare
+            Repo : constant Version.Repository.Repository_Handle :=
+              Version.Repository.Open_Git_Dir (Git);
+         begin
+            Builder.Rule_Set.Case_Insensitive := Core_Ignore_Case (Repo);
+            Load_Core_Excludes_File (Builder.Rule_Set, Repo);
+            Load_Info_Exclude
+              (Builder.Rule_Set, Version.Repository.Common_Git_Dir (Repo));
+         end;
+      end if;
+   end Add_Repository_Excludes;
 
    --  Each .gitignore of the tree, read as git reads them: a directory's
    --  own first, then its subdirectories' in name order -- and none in a
@@ -2362,7 +2588,8 @@ package body Version.Ignore is
                     (Rules              => Rules,
                      Base_Dir           => Relative_Path (Root, Dir),
                      Path               => Own,
-                     Skip_Symbolic_Link => True);
+                     Skip_Symbolic_Link => True,
+                     Source_Kind        => Gitignore_Source);
                end if;
             end;
          end if;
@@ -2578,7 +2805,8 @@ package body Version.Ignore is
      (Rules                               : Ignore_Rules;
       Relative_Path                       : String;
       Is_Directory                       : Boolean;
-      Count_Trailing_Double_Star_Directory : Boolean := True)
+      Count_Trailing_Double_Star_Directory : Boolean := True;
+      Boundary                            : String := "")
       return Match_Result
    is
       Result : Match_Result;
@@ -2599,7 +2827,14 @@ package body Version.Ignore is
          declare
             Item : Rule renames Rules.Rules.Constant_Reference (I).Element.all;
          begin
-            if Rule_Matches
+            if (Boundary'Length = 0
+                or else not Rule_Matches
+                  (Item                                => Item,
+                   Relative_Path                       => Boundary,
+                   Is_Directory                        => True,
+                   Count_Trailing_Double_Star_Directory => False,
+                   Case_Insensitive                    => Rules.Case_Insensitive))
+              and then Rule_Matches
                  (Item                                => Item,
                   Relative_Path                       => Relative_Path,
                   Is_Directory                        => Is_Directory,
@@ -2612,7 +2847,10 @@ package body Version.Ignore is
                   Is_Ignored  => not Item.Negated,
                   Source_Path => Item.Source_Path,
                   Source_Line => Item.Source_Line,
-                  Pattern     => Item.Source_Pattern);
+                  Pattern     => Item.Source_Pattern,
+                  Base_Dir    => Item.Base_Dir,
+                  Source_Kind => Item.Source_Kind,
+                  Reason      => Direct_Rule_Match);
             end if;
          end;
       end loop;
@@ -2677,8 +2915,21 @@ package body Version.Ignore is
      (Rules : Ignore_Rules; Relative_Path : String; Is_Directory : Boolean)
       return Match_Result
    is
+   begin
+      return Match_Within (Rules, Relative_Path, Is_Directory, "");
+   end Match;
+
+   function Match_Within
+     (Rules         : Ignore_Rules;
+      Relative_Path : String;
+      Is_Directory  : Boolean;
+      Boundary      : String)
+      return Match_Result
+   is
       Normal_Path : constant String :=
         Normalize_Query_Path (To_String (Rules.Root_Path), Relative_Path);
+      Normal_Boundary : constant String :=
+        Normalize_Query_Path (To_String (Rules.Root_Path), Boundary);
       Result      : Match_Result;
    begin
       if Normal_Path'Length = 0 then
@@ -2689,21 +2940,42 @@ package body Version.Ignore is
          return Result;
       end if;
 
-      declare
-         Parent : constant Match_Result :=
-           Ignored_Parent_Match (Rules => Rules, Relative_Path => Normal_Path);
-      begin
-         if Parent.Is_Ignored then
-            return Parent;
+      for I in Normal_Path'Range loop
+         if Normal_Path (I) = '/' and then I > Normal_Path'First then
+            declare
+               Parent_Path : constant String :=
+                 Normal_Path (Normal_Path'First .. I - 1);
+            begin
+               if Normal_Boundary'Length = 0
+                 or else Parent_Path'Length > Normal_Boundary'Length
+               then
+                  declare
+                     Parent : constant Match_Result :=
+                       Match_Direct
+                         (Rules                               => Rules,
+                          Relative_Path                       => Parent_Path,
+                          Is_Directory                        => True,
+                          Count_Trailing_Double_Star_Directory => False,
+                          Boundary                            => Normal_Boundary);
+                  begin
+                     if Parent.Is_Ignored then
+                        Result := Parent;
+                        Result.Reason := Ignored_Parent;
+                        return Result;
+                     end if;
+                  end;
+               end if;
+            end;
          end if;
-      end;
+      end loop;
 
       return
         Match_Direct
           (Rules         => Rules,
            Relative_Path => Normal_Path,
-           Is_Directory  => Is_Directory);
-   end Match;
+           Is_Directory  => Is_Directory,
+           Boundary      => Normal_Boundary);
+   end Match_Within;
 
    function Is_Ignored
      (Rules : Ignore_Rules; Relative_Path : String; Is_Directory : Boolean)

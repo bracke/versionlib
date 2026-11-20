@@ -9,6 +9,78 @@ package Version.Ignore is
 
    type Ignore_Rules is private;
 
+   type Rule_Source_Kind is
+     (Global_Exclude_Source,
+      Repository_Exclude_Source,
+      Gitignore_Source,
+      Ignore_Source,
+      Rgignore_Source,
+      Explicit_Source);
+
+   type Source_Load_Status is
+     (Source_Loaded,
+      Source_Not_Found,
+      Source_Not_Regular_File,
+      Source_Skipped_Symbolic_Link,
+      Source_Open_Failed,
+      Source_Read_Failed);
+
+   type Source_Load_Result is record
+      Status      : Source_Load_Status := Source_Not_Found;
+      Source_Path : Unbounded_String;
+      Rules_Added : Natural := 0;
+   end record;
+
+   type Rule_Set_Builder is limited private;
+
+   function Create
+     (Root             : String;
+      Case_Insensitive : Boolean := False)
+      return Rule_Set_Builder;
+
+   procedure Initialize
+     (Builder          : in out Rule_Set_Builder;
+      Root             : String;
+      Case_Insensitive : Boolean := False);
+   --  Reset Builder for Root. This form supports builders held inside
+   --  limited traversal-policy objects.
+
+   procedure Add_File
+     (Builder            : in out Rule_Set_Builder;
+      Path               : String;
+      Base_Dir           : String;
+      Kind               : Rule_Source_Kind;
+      Precedence         : Integer;
+      Result             : out Source_Load_Result;
+      Skip_Symbolic_Link : Boolean := True);
+
+   procedure Add_Text
+     (Builder     : in out Rule_Set_Builder;
+      Text        : String;
+      Source_Name : String;
+      Base_Dir    : String;
+      Kind        : Rule_Source_Kind;
+      Precedence  : Integer;
+      Rules_Added : out Natural);
+
+   procedure Add_Repository_Excludes
+     (Builder : in out Rule_Set_Builder;
+      Root    : String);
+   --  Add the configured global excludes file and repository info/exclude
+   --  for Root, using the same configuration resolution as Load. Tree-local
+   --  ignore files remain under the caller's lazy traversal control.
+
+   function Finish (Builder : Rule_Set_Builder) return Ignore_Rules;
+   --  Finish orders sources by caller precedence, then directory scope, then
+   --  declaration order. The result has no public mutator and may be shared
+   --  between tasks for concurrent read-only matching. A builder is local to
+   --  its constructing task.
+
+   function Snapshot (Builder : Rule_Set_Builder) return Ignore_Rules;
+   --  A precedence-ordered read-only view of the rules added so far. This is
+   --  intended for lazy directory traversal: add the ignore sources found in
+   --  a directory, snapshot, then decide which children may be entered.
+
    function Load
      (Root : String)
       return Ignore_Rules;
@@ -54,12 +126,17 @@ package Version.Ignore is
    --  file. `Is_Ignored` against the result answers "does this path match the
    --  pattern set" -- which for sparse-checkout means "is it included".
 
+   type Match_Reason is (No_Ignore_Match, Direct_Rule_Match, Ignored_Parent);
+
    type Match_Result is record
       Has_Match   : Boolean := False;
       Is_Ignored  : Boolean := False;
       Source_Path : Unbounded_String;
       Source_Line : Natural := 0;
       Pattern     : Unbounded_String;
+      Base_Dir    : Unbounded_String;
+      Source_Kind : Rule_Source_Kind := Gitignore_Source;
+      Reason      : Match_Reason := No_Ignore_Match;
    end record;
 
    function Match
@@ -67,6 +144,17 @@ package Version.Ignore is
       Relative_Path : String;
       Is_Directory  : Boolean)
       return Match_Result;
+
+   function Match_Within
+     (Rules         : Ignore_Rules;
+      Relative_Path : String;
+      Is_Directory  : Boolean;
+      Boundary      : String)
+      return Match_Result;
+   --  Match Relative_Path while treating Boundary as an explicitly selected
+   --  traversal root. Ignore rules may still match Relative_Path directly or
+   --  exclude directories below Boundary, but Boundary and its ancestors do
+   --  not make the result an ignored descendant.
 
    --  git's wildmatch with pathname semantics: `*`, `?` and `[...]` do not
    --  cross a '/', `**` does.  `.gitattributes` matches with exactly this,
@@ -86,6 +174,9 @@ private
       Source_Path    : Unbounded_String;
       Source_Pattern : Unbounded_String;
       Source_Line    : Natural := 0;
+      Source_Kind    : Rule_Source_Kind := Gitignore_Source;
+      Precedence     : Integer := 0;
+      Sequence       : Natural := 0;
       Negated        : Boolean := False;
       Directory_Only : Boolean := False;
       Anchored       : Boolean := False;
@@ -100,6 +191,10 @@ private
       Rules            : Rule_Vectors.Vector;
       Case_Insensitive : Boolean := False;
       Root_Path        : Unbounded_String;
+   end record;
+
+   type Rule_Set_Builder is limited record
+      Rule_Set : Ignore_Rules;
    end record;
 
 end Version.Ignore;
