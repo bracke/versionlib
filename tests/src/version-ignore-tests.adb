@@ -81,6 +81,24 @@ package body Version.Ignore.Tests is
       Version.Git_Fixtures.Run (Root, "git config gc.auto 0");
    end Init_Empty_Repo;
 
+   procedure Empty_Rule_Set_State
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      pragma Unreferenced (T);
+      Empty : constant Version.Ignore.Ignore_Rules :=
+        Version.Ignore.Rules_From_Text ("/", "");
+      Populated : constant Version.Ignore.Ignore_Rules :=
+        Version.Ignore.Rules_From_Text
+          ("/", "*.o" & Character'Val (10));
+   begin
+      Assert
+        (Version.Ignore.Is_Empty (Empty),
+         "an empty rule source should produce an empty rule set");
+      Assert
+        (not Version.Ignore.Is_Empty (Populated),
+         "a parsed pattern should produce a nonempty rule set");
+   end Empty_Rule_Set_State;
+
    procedure Basic_Rule_Matching (T : in out AUnit.Test_Cases.Test_Case'Class)
    is
       Root    : constant String :=
@@ -815,6 +833,14 @@ package body Version.Ignore.Tests is
          Assert
            (Version.Ignore.Is_Ignored (Rules, "cache/generated.txt", False),
             "directory-only rule should ignore descendants of the directory");
+         Assert
+           (Version.Ignore.Is_Ignored
+              (Rules, "one/two/cache/three/generated.txt", False),
+            "directory-only basename rule should match a deep directory component");
+         Assert
+           (not Version.Ignore.Is_Ignored
+              (Rules, "one/two/cache.txt/three/generated.txt", False),
+            "directory-only basename rule should not match a partial component");
       end;
 
       Ada.Directories.Set_Directory (Old_Dir);
@@ -3115,6 +3141,54 @@ package body Version.Ignore.Tests is
       end;
    end Scoped_Builder_File_Load_Results;
 
+   procedure Parent_Decision_Avoids_Ancestor_Rematch
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      Root : constant String :=
+        Version.Temp_Fixture.Root (Version.Temp_Fixture.Test_Case (T));
+      Builder : Version.Ignore.Rule_Set_Builder := Version.Ignore.Create (Root);
+      Added   : Natural;
+   begin
+      Version.Ignore.Add_Text
+        (Builder     => Builder,
+         Text        => "cache/" & Character'Val (10)
+           & "!cache/" & Character'Val (10)
+           & "*.tmp" & Character'Val (10)
+           & "src/generated/" & Character'Val (10)
+           & "!src/generated/" & Character'Val (10)
+           & "src/generated/*.ads" & Character'Val (10),
+         Source_Name => "<walk-test>",
+         Base_Dir    => "",
+         Kind        => Version.Ignore.Gitignore_Source,
+         Precedence  => 10,
+         Rules_Added => Added);
+      declare
+         Rules : constant Version.Ignore.Ignore_Rules :=
+           Version.Ignore.Finish (Builder);
+      begin
+         Assert (Added = 6, "walk test should contain every rule");
+         Assert
+           (not Version.Ignore.Is_Ignored_In (Rules, "cache", True, False),
+            "a later directory negation should let the walker enter cache");
+         Assert
+           (Version.Ignore.Is_Ignored_In (Rules, "cache/file.tmp", False, False),
+            "the current basename should still match after an included parent");
+         Assert
+           (not Version.Ignore.Is_Ignored_In (Rules, "cache/file.adb", False, False),
+            "resolved ancestor rules should not be rematched for a child");
+         Assert
+           (not Version.Ignore.Is_Ignored_In (Rules, "src/generated", True, False),
+            "a slash-pattern negation should let the walker enter a directory");
+         Assert
+           (Version.Ignore.Is_Ignored_In
+              (Rules, "src/generated/output.ads", False, False),
+            "a direct slash pattern should match the current child");
+         Assert
+           (Version.Ignore.Is_Ignored_In (Rules, "cache/file.adb", False, True),
+            "an ignored parent should keep every child ignored");
+      end;
+   end Parent_Decision_Avoids_Ancestor_Rematch;
+
    procedure Explicit_Boundary_Preserves_Descendant_Rules
      (T : in out AUnit.Test_Cases.Test_Case'Class)
    is
@@ -3160,6 +3234,10 @@ package body Version.Ignore.Tests is
    overriding
    procedure Register_Tests (T : in out Test_Case) is
    begin
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T,
+         Empty_Rule_Set_State'Access,
+         "Ignore: empty rule set state");
       AUnit.Test_Cases.Registration.Register_Routine
         (T,
          Basic_Rule_Matching'Access,
@@ -3268,6 +3346,10 @@ package body Version.Ignore.Tests is
         (T,
          Scoped_Builder_File_Load_Results'Access,
          "Ignore: scoped builder file load results");
+      AUnit.Test_Cases.Registration.Register_Routine
+        (T,
+         Parent_Decision_Avoids_Ancestor_Rematch'Access,
+         "Ignore: parent decision avoids ancestor rematching");
       AUnit.Test_Cases.Registration.Register_Routine
         (T,
          Explicit_Boundary_Preserves_Descendant_Rules'Access,

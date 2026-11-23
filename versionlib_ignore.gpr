@@ -1,0 +1,23 @@
+with "../cryptolib/cryptolib.gpr";
+with "../hostkit/hostkit_source.gpr";
+
+project Versionlib_Ignore is
+
+   --  Version.Ignore is also useful to small tools which do not otherwise
+   --  need the complete Versionlib command/transport stack.  Keep this as a
+   --  source project: GPRbuild then compiles only the semantic closure of
+   --  Version.Ignore instead of linking every unit in the Versionlib static
+   --  library (including the SSH runtime and its background task).
+   for Source_Dirs use ("src", "config");
+   for Object_Dir use "obj/ignore";
+   for Create_Missing_Dirs use "True";
+   for Languages use ("Ada");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        External_As_List ("ADAFLAGS", " ") &
+        ("-O3", "-gnatn", "-gnat2022", "-gnatyM120", "-gnatX", "-gnata",
+         "-gnatW8", "-ffunction-sections", "-fdata-sections");
+   end Compiler;
+
+end Versionlib_Ignore;

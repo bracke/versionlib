@@ -2,6 +2,9 @@ with Ada.Containers.Vectors;
 with Ada.Strings.Unbounded;
 
 with Version.Repository;
+private with Ada.Finalization;
+private with System.Atomic_Counters;
+private with Version.Platform;
 
 package Version.Ignore is
 
@@ -80,6 +83,10 @@ package Version.Ignore is
    --  A precedence-ordered read-only view of the rules added so far. This is
    --  intended for lazy directory traversal: add the ignore sources found in
    --  a directory, snapshot, then decide which children may be entered.
+
+   function Is_Empty (Rules : Ignore_Rules) return Boolean;
+   --  Whether Rules contains no patterns. Callers that walk large trees can
+   --  use this to avoid path normalization when there is nothing to match.
 
    function Load
      (Root : String)
@@ -168,11 +175,24 @@ package Version.Ignore is
 
 private
 
+   Max_Fast_Rule_Text : constant := 64;
+
+   type Fast_Rule_Kind is
+     (General_Rule,
+      Exact_Component_Rule,
+      Exact_Root_Component_Rule,
+      Prefix_Component_Rule,
+      Suffix_Component_Rule);
+
    type Rule is record
       Base_Dir       : Unbounded_String;
       Pattern        : Unbounded_String;
       Source_Path    : Unbounded_String;
       Source_Pattern : Unbounded_String;
+      Required_Literal : Unbounded_String;
+      Fast_Text       : String (1 .. Max_Fast_Rule_Text) := [others => Character'Val (0)];
+      Fast_Text_Length : Natural range 0 .. Max_Fast_Rule_Text := 0;
+      Fast_Kind       : Fast_Rule_Kind := General_Rule;
       Source_Line    : Natural := 0;
       Source_Kind    : Rule_Source_Kind := Gitignore_Source;
       Precedence     : Integer := 0;
@@ -181,16 +201,38 @@ private
       Directory_Only : Boolean := False;
       Anchored       : Boolean := False;
       Contains_Slash : Boolean := False;
+      Plain_Pattern  : Boolean := False;
    end record;
 
    package Rule_Vectors is new Ada.Containers.Vectors
      (Index_Type   => Natural,
       Element_Type => Rule);
 
+   type Rule_Array is array (Natural range <>) of Rule;
+   type Rule_Array_Access is access Rule_Array;
+
+   type Shared_Rule_Array;
+   type Shared_Rule_Array_Access is access Shared_Rule_Array;
+
+   type Shared_Rule_Array is record
+      Counter : System.Atomic_Counters.Atomic_Counter;
+      Items   : Rule_Array_Access;
+   end record;
+
+   type Rule_Cache is new Ada.Finalization.Controlled with record
+      Shared : Shared_Rule_Array_Access;
+   end record;
+
+   overriding procedure Adjust (Self : in out Rule_Cache);
+   overriding procedure Finalize (Self : in out Rule_Cache);
+
    type Ignore_Rules is record
       Rules            : Rule_Vectors.Vector;
+      Matching_Rules   : Rule_Cache;
       Case_Insensitive : Boolean := False;
       Root_Path        : Unbounded_String;
+      Query_Platform   : Version.Platform.Platform_Kind := Version.Platform.Current;
+      Base_Case_Insensitive : Boolean := Version.Platform.Is_Case_Insensitive_Default;
    end record;
 
    type Rule_Set_Builder is limited record

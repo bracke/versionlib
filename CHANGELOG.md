@@ -1,3 +1,15 @@
+- Embedding speed: `versionlib_ignore.gpr` exposes the source-level closure of `Version.Ignore` so latency-sensitive
+  tools do not link the complete transport stack. Conditional `onbranch:` includes use the focused
+  `Version.Repository_Branch` reader, including loose HEAD and reftable storage, without loading refs, fetch, HTTP,
+  or SSH. A conservative mandatory-literal prefilter rejects impossible wildcard matches before the general engine;
+  bracket expressions deliberately disable tail extraction so POSIX classes such as `[[:digit:]]` remain exact.
+- Embedding speed: `Version.Ignore.Is_Empty` lets tree walkers skip empty snapshots, and each snapshot captures its path-normalization and host case-folding policy once instead of probing the environment for every rule and path. Normal traversal paths are normalized without allocation, basename directory rules are linear in path depth, and parsed literal patterns bypass repeated wildcard-shape detection.
+- Embedding speed: parsed ignore rules preclassify exact component, anchored root component, literal prefix, and literal suffix forms. These common rules compare path slices directly without constructing temporary strings, materializing the general matcher's unused literal, or entering the recursive wildcard matcher. Boolean queries avoid provenance-string adjustment, and clean relative POSIX queries bypass normalization; general patterns and provenance queries retain the existing paths.
+- Embedding speed: immutable ignore snapshots keep their matching order in a contiguous, atomically shared array, so a
+  Boolean path query no longer constructs and finalizes a controlled vector reference for every rule it attempts.
+  Snapshot copies and concurrent readers retain independent, read-only lifetime ownership.
+- Embedding speed: `Is_Ignored_In` uses its caller-supplied parent decision to match only the current path target;
+  ancestor directory patterns were already resolved by the recursive walker and are no longer rescanned per rule.
 - Embedding: `Version.Ignore` has a scoped rule-set builder with explicit source precedence, standard repository excludes, source-load outcomes, lazy-traversal snapshots, explicit-root boundary matching and effective-rule provenance, so callers can compose `.gitignore`-syntax sources without a second parser; existing loaders are unchanged.
 - Task safety: a file another task of the program has open is read and written all the same. GNAT's default open form refuses a file the program already has open (`Use_Error: reopening shared file`), so the configuration, objects, packs, refs and every other file read or written here failed whenever two tasks touched the same one; every Open and Create of a file now says `shared=no` (a test changes and reads the configuration while it is held open).
 - Fix: a grep pattern is compiled into its caller's expression (`Version.Grep.Compile_Pattern_Into`), and one result of the three a pattern's kind may give is in its frame, not all three: `Compile_Pattern`'s frame was 440 KB and `Prepare`'s 301 KB, past a sixth of a task's default stack; both are now under 150 KB.

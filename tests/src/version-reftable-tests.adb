@@ -8,6 +8,7 @@ with Version.Files;
 with Version.Maintenance;
 with Version.Refs;
 with Version.Repository;
+with Version.Repository_Branch;
 with Version.Reftable.Writer;
 with Version.Ref_Transaction;
 with Version.Ref_Cache;
@@ -163,6 +164,9 @@ package body Version.Reftable.Tests is
          Assert (Version.Refs.Is_Attached (Head)
                  and then Version.Refs.Branch_Name (Head) = "main",
                  "HEAD should be attached to main");
+         Assert
+           (Version.Repository_Branch.Current_Name (Repo) = "main",
+            "lightweight reftable branch reader should resolve main");
          Assert (Version.Refs.Current_Commit_Id (Repo) = Want,
                  "current commit id should match git rev-parse HEAD");
          Assert (Version.Refs.Resolve_Ref (Repo, "refs/heads/main") = Want,

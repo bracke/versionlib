@@ -3,18 +3,69 @@ with Ada.Directories; use Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.IO_Exceptions;
 with Ada.Text_IO;
+with Ada.Unchecked_Deallocation;
 with Ada.Containers; use Ada.Containers;
 with GNAT.OS_Lib;
 with Hostkit.Directory_Listing;
-with Version.Config;
 with Version.Files;
-with Version.Platform;
-with Version.Refs;
+with Version.Repository_Branch;
 with Ada.Characters.Handling;
 
 package body Version.Ignore is
 
    use type Version.Platform.Platform_Kind;
+
+   procedure Free is new Ada.Unchecked_Deallocation
+     (Object => Rule_Array,
+      Name   => Rule_Array_Access);
+
+   procedure Free is new Ada.Unchecked_Deallocation
+     (Object => Shared_Rule_Array,
+      Name   => Shared_Rule_Array_Access);
+
+   procedure Release (Self : in out Rule_Cache);
+
+   procedure Release (Self : in out Rule_Cache) is
+   begin
+      if Self.Shared /= null
+        and then System.Atomic_Counters.Decrement (Self.Shared.Counter)
+      then
+         Free (Self.Shared.Items);
+         Free (Self.Shared);
+      end if;
+      Self.Shared := null;
+   end Release;
+
+   overriding procedure Adjust (Self : in out Rule_Cache) is
+   begin
+      if Self.Shared /= null then
+         System.Atomic_Counters.Increment (Self.Shared.Counter);
+      end if;
+   end Adjust;
+
+   overriding procedure Finalize (Self : in out Rule_Cache) is
+   begin
+      Release (Self);
+   end Finalize;
+
+   function Trim (Value : String) return String is
+      First : Natural := Value'First;
+      Last  : Natural := Value'Last;
+
+      function Is_Blank (Item : Character) return Boolean is
+        (Item = ' '
+         or else Item = Character'Val (9)
+         or else Item = Character'Val (10)
+         or else Item = Character'Val (13));
+   begin
+      while First <= Value'Last and then Is_Blank (Value (First)) loop
+         First := First + 1;
+      end loop;
+      while Last >= Value'First and then Is_Blank (Value (Last)) loop
+         Last := Last - 1;
+      end loop;
+      return (if First > Last then "" else Value (First .. Last));
+   end Trim;
 
    package String_Vectors is new
      Ada.Containers.Vectors
@@ -133,6 +184,53 @@ package body Version.Ignore is
       return False;
    end Has_Slash;
 
+   function Longest_Required_Literal (Pattern : String) return String is
+      Best_First : Natural := 0;
+      Best_Last  : Natural := 0;
+      Run_First  : Natural := 0;
+      Position   : Integer := Pattern'First;
+
+      procedure Keep_Run (Last : Integer);
+
+      procedure Keep_Run (Last : Integer) is
+      begin
+         if Run_First /= 0
+           and then Last >= Run_First
+           and then
+             (Best_First = 0 or else Last - Run_First > Best_Last - Best_First)
+         then
+            Best_First := Run_First;
+            Best_Last := Last;
+         end if;
+         Run_First := 0;
+      end Keep_Run;
+   begin
+      while Position <= Pattern'Last loop
+         if Pattern (Position) = '\' then
+            Keep_Run (Position - 1);
+            Position := Position + 2;
+         elsif Pattern (Position) = '[' then
+            Keep_Run (Position - 1);
+            --  A bracket expression can itself contain bracketed POSIX
+            --  classes (`[[:digit:]]`), collating symbols, and equivalence
+            --  classes.  Stop deriving a mandatory tail literal here rather
+            --  than risk treating an inner or outer closing bracket as text.
+            Position := Pattern'Last + 1;
+         elsif Pattern (Position) in '*' | '?' | '/' then
+            Keep_Run (Position - 1);
+            Position := Position + 1;
+         else
+            if Run_First = 0 then
+               Run_First := Position;
+            end if;
+            Position := Position + 1;
+         end if;
+      end loop;
+      Keep_Run (Pattern'Last);
+      return
+        (if Best_First = 0 then "" else Pattern (Best_First .. Best_Last));
+   end Longest_Required_Literal;
+
    function Is_Git_Internal_Path (Path : String) return Boolean is
    begin
       return
@@ -200,13 +298,13 @@ package body Version.Ignore is
                if I = Value'First then
                   return "";
                else
-                  return Version.Config.Trim (Value (Value'First .. I - 1));
+                  return Trim (Value (Value'First .. I - 1));
                end if;
             end if;
          end if;
       end loop;
 
-      return Version.Config.Trim (Value);
+      return Trim (Value);
    end Strip_Config_Value_Comment;
 
    procedure Sort (Items : in out String_Vectors.Vector) is
@@ -621,11 +719,16 @@ package body Version.Ignore is
    end Basename_Matches;
 
    --  Two spellings of the same directory, as the host would judge them.
-   function Same_Base (Left, Right : String) return Boolean;
+   function Same_Base
+     (Left, Right     : String;
+      Case_Insensitive : Boolean) return Boolean;
 
-   function Same_Base (Left, Right : String) return Boolean is
+   function Same_Base
+     (Left, Right     : String;
+      Case_Insensitive : Boolean) return Boolean
+   is
    begin
-      if not Version.Platform.Is_Case_Insensitive_Default then
+      if not Case_Insensitive then
          return Left = Right;
       end if;
 
@@ -634,7 +737,10 @@ package body Version.Ignore is
    end Same_Base;
 
    function Rule_Applies_To_Path
-     (Item : Rule; Path : String; Local_First : out Positive)
+     (Item                  : Rule;
+      Path                  : String;
+      Base_Case_Insensitive : Boolean;
+      Local_First           : out Positive)
       return Boolean
    is
    begin
@@ -659,7 +765,9 @@ package body Version.Ignore is
          --  rules in it apply. Where the host distinguishes case, git's open
          --  fails and so must this comparison.
          if not Same_Base
-                  (Path (Path'First .. Path'First + Base'Length - 1), Base)
+                  (Path (Path'First .. Path'First + Base'Length - 1),
+                   Base,
+                   Base_Case_Insensitive)
          then
             return False;
          end if;
@@ -679,18 +787,50 @@ package body Version.Ignore is
    end Rule_Applies_To_Path;
 
    function Single_Target_Matches
-     (Item : Rule; Local : String; Case_Insensitive : Boolean) return Boolean
+     (Item             : Rule;
+      Local            : String;
+      Case_Insensitive : Boolean;
+      Target_First     : Natural := 0) return Boolean
    is
       Pattern : constant String := To_String (Item.Pattern);
+
+      function Matches (Text : String) return Boolean is
+        (if Item.Plain_Pattern
+         then Pattern'Length = Text'Length
+           and then
+             (for all Offset in 0 .. Pattern'Length - 1 =>
+                Characters_Equal
+                  (Pattern (Pattern'First + Offset),
+                   Text (Text'First + Offset),
+                   Case_Insensitive))
+         else Glob_Match (Pattern, Text, Case_Insensitive));
    begin
       if Local'Length = 0 then
          return False;
       end if;
 
       if Item.Anchored or else Item.Contains_Slash then
-         return Glob_Match (Pattern, Local, Case_Insensitive);
+         return Matches (Local);
+      elsif Target_First /= 0 then
+         return Matches (Local (Target_First .. Local'Last));
       else
-         return Basename_Matches (Pattern, Local, Case_Insensitive);
+         if Item.Plain_Pattern then
+            declare
+               Start : Positive := Local'First;
+            begin
+               for I in Local'Range loop
+                  if Local (I) = '/' then
+                     if Matches (Local (Start .. I - 1)) then
+                        return True;
+                     end if;
+                     Start := I + 1;
+                  end if;
+               end loop;
+               return Matches (Local (Start .. Local'Last));
+            end;
+         else
+            return Basename_Matches (Pattern, Local, Case_Insensitive);
+         end if;
       end if;
    end Single_Target_Matches;
 
@@ -728,6 +868,46 @@ package body Version.Ignore is
          return False;
       end if;
 
+      --  An unanchored basename rule can only select a directory component.
+      --  Test each component once instead of asking Basename_Matches about
+      --  every successively longer parent path (quadratic on deep paths).
+      if not Item.Anchored and then not Item.Contains_Slash then
+         declare
+            Pattern         : constant String := To_String (Item.Pattern);
+            Component_First : Positive := Local'First;
+
+            function Matches (Text : String) return Boolean is
+              (if Item.Plain_Pattern
+               then Pattern'Length = Text'Length
+                 and then
+                   (for all Offset in 0 .. Pattern'Length - 1 =>
+                      Characters_Equal
+                        (Pattern (Pattern'First + Offset),
+                         Text (Text'First + Offset),
+                         Case_Insensitive))
+               else Glob_Match (Pattern, Text, Case_Insensitive));
+         begin
+            for I in Local'Range loop
+               if Local (I) = '/' then
+                  if I > Component_First
+                    and then Matches (Local (Component_First .. I - 1))
+                  then
+                     return True;
+                  end if;
+
+                  if I < Local'Last then
+                     Component_First := I + 1;
+                  end if;
+               end if;
+            end loop;
+
+            return
+              Target_Is_Directory
+              and then Component_First <= Local'Last
+              and then Matches (Local (Component_First .. Local'Last));
+         end;
+      end if;
+
       if Target_Is_Directory
         and then (Single_Target_Matches (Item, Local, Case_Insensitive)
                   or else
@@ -751,12 +931,117 @@ package body Version.Ignore is
       return False;
    end Directory_Target_Matches;
 
+   function Fast_Text_Matches
+     (Item             : Rule;
+      Text             : String;
+      Case_Insensitive : Boolean) return Boolean
+   is
+      Size : constant Natural := Item.Fast_Text_Length;
+   begin
+      case Item.Fast_Kind is
+         when General_Rule =>
+            return False;
+         when Exact_Component_Rule | Exact_Root_Component_Rule =>
+            if Text'Length /= Size then
+               return False;
+            end if;
+            for Offset in 0 .. Size - 1 loop
+               if not Characters_Equal
+                 (Text (Text'First + Offset), Item.Fast_Text (1 + Offset), Case_Insensitive)
+               then
+                  return False;
+               end if;
+            end loop;
+            return True;
+         when Prefix_Component_Rule =>
+            if Text'Length < Size then
+               return False;
+            end if;
+            for Offset in 0 .. Size - 1 loop
+               if not Characters_Equal
+                 (Text (Text'First + Offset), Item.Fast_Text (1 + Offset), Case_Insensitive)
+               then
+                  return False;
+               end if;
+            end loop;
+            return True;
+         when Suffix_Component_Rule =>
+            if Text'Length < Size then
+               return False;
+            end if;
+            for Offset in 0 .. Size - 1 loop
+               if not Characters_Equal
+                 (Text (Text'Last - Size + 1 + Offset),
+                  Item.Fast_Text (1 + Offset),
+                  Case_Insensitive)
+               then
+                  return False;
+               end if;
+            end loop;
+            return True;
+      end case;
+   end Fast_Text_Matches;
+
+   function Fast_Component_Matches
+     (Item             : Rule;
+      Text             : String;
+      Is_Directory     : Boolean;
+      Case_Insensitive : Boolean;
+      Target_First     : Natural := 0) return Boolean
+   is
+      Start : Positive := Text'First;
+   begin
+      if Text'Length = 0 then
+         return False;
+      end if;
+      if Target_First /= 0 then
+         if Item.Fast_Kind = Exact_Root_Component_Rule
+           and then Target_First /= Text'First
+         then
+            return False;
+         end if;
+         return
+           (not Item.Directory_Only or else Is_Directory)
+           and then Fast_Text_Matches
+             (Item, Text (Target_First .. Text'Last), Case_Insensitive);
+      end if;
+      if Item.Fast_Kind = Exact_Root_Component_Rule then
+         for I in Text'Range loop
+            if Text (I) = '/' then
+               return
+                 I > Text'First
+                 and then Fast_Text_Matches
+                   (Item, Text (Text'First .. I - 1), Case_Insensitive);
+            end if;
+         end loop;
+         return
+           (not Item.Directory_Only or else Is_Directory)
+           and then Fast_Text_Matches (Item, Text, Case_Insensitive);
+      end if;
+      for I in Text'Range loop
+         if Text (I) = '/' then
+            if I > Start
+              and then Fast_Text_Matches (Item, Text (Start .. I - 1), Case_Insensitive)
+            then
+               return True;
+            end if;
+            Start := I + 1;
+         end if;
+      end loop;
+      return
+        Start <= Text'Last
+        and then (not Item.Directory_Only or else Is_Directory)
+        and then Fast_Text_Matches (Item, Text (Start .. Text'Last), Case_Insensitive);
+   end Fast_Component_Matches;
+
    function Rule_Matches
      (Item                                : Rule;
       Relative_Path                       : String;
       Is_Directory                       : Boolean;
       Count_Trailing_Double_Star_Directory : Boolean := True;
-      Case_Insensitive                   : Boolean := False)
+      Case_Insensitive                   : Boolean := False;
+      Base_Case_Insensitive              : Boolean := False;
+      Target_First                       : Natural := 0)
       return Boolean
    is
       Local_First : Positive;
@@ -765,50 +1050,95 @@ package body Version.Ignore is
          return False;
       end if;
 
-      if Is_Git_Internal_Path (Relative_Path) then
-         return False;
-      end if;
-
-      if not Rule_Applies_To_Path (Item, Relative_Path, Local_First) then
+      if not Rule_Applies_To_Path
+        (Item, Relative_Path, Base_Case_Insensitive, Local_First)
+      then
          return False;
       end if;
 
       declare
          Local_Text : String renames Relative_Path (Local_First .. Relative_Path'Last);
       begin
-         if Item.Directory_Only then
+         if Item.Fast_Kind /= General_Rule then
             return
-              Directory_Target_Matches
-                (Item                => Item,
-                 Local               => Local_Text,
-                 Target_Is_Directory => Is_Directory,
-                 Count_Trailing_Double_Star_Directory =>
-                   Count_Trailing_Double_Star_Directory,
-                 Case_Insensitive    => Case_Insensitive);
+              Fast_Component_Matches
+                (Item,
+                 Local_Text,
+                 Is_Directory,
+                 Case_Insensitive,
+                 (if Target_First = 0
+                  then 0
+                  else Natural'Max (Target_First, Local_First)));
+         end if;
+         declare
+            Required : constant String := To_String (Item.Required_Literal);
+         begin
+            if Required'Length > 0
+              and then not Case_Insensitive
+              and then Ada.Strings.Fixed.Index (Local_Text, Required) = 0
+            then
+               return False;
+            end if;
+         end;
+         if Item.Directory_Only then
+            if Target_First /= 0 then
+               return
+                 Is_Directory
+                 and then Single_Target_Matches
+                   (Item,
+                    Local_Text,
+                    Case_Insensitive,
+                    Natural'Max (Target_First, Local_First));
+            else
+               return
+                 Directory_Target_Matches
+                   (Item                => Item,
+                    Local               => Local_Text,
+                    Target_Is_Directory => Is_Directory,
+                    Count_Trailing_Double_Star_Directory =>
+                      Count_Trailing_Double_Star_Directory,
+                    Case_Insensitive    => Case_Insensitive);
+            end if;
          elsif Is_Directory then
             return
-              Single_Target_Matches (Item, Local_Text, Case_Insensitive)
-              or else Directory_Target_Matches
-                (Item                => Item,
-                 Local               => Local_Text,
-                 Target_Is_Directory => True,
-                 Count_Trailing_Double_Star_Directory =>
-                   Count_Trailing_Double_Star_Directory,
-                 Case_Insensitive    => Case_Insensitive)
+              Single_Target_Matches
+                (Item,
+                 Local_Text,
+                 Case_Insensitive,
+                 (if Target_First = 0
+                  then 0
+                  else Natural'Max (Target_First, Local_First)))
+              or else
+                (Target_First = 0
+                 and then Directory_Target_Matches
+                   (Item                => Item,
+                    Local               => Local_Text,
+                    Target_Is_Directory => True,
+                    Count_Trailing_Double_Star_Directory =>
+                      Count_Trailing_Double_Star_Directory,
+                    Case_Insensitive    => Case_Insensitive))
               or else
                 (Count_Trailing_Double_Star_Directory
                  and then Trailing_Double_Star_Directory_Matches
                             (Item, Local_Text, Case_Insensitive));
          else
             return
-              Single_Target_Matches (Item, Local_Text, Case_Insensitive)
-              or else Directory_Target_Matches
-                (Item                => Item,
-                 Local               => Local_Text,
-                 Target_Is_Directory => False,
-                 Count_Trailing_Double_Star_Directory =>
-                   Count_Trailing_Double_Star_Directory,
-                 Case_Insensitive    => Case_Insensitive);
+              Single_Target_Matches
+                (Item,
+                 Local_Text,
+                 Case_Insensitive,
+                 (if Target_First = 0
+                  then 0
+                  else Natural'Max (Target_First, Local_First)))
+              or else
+                (Target_First = 0
+                 and then Directory_Target_Matches
+                   (Item                => Item,
+                    Local               => Local_Text,
+                    Target_Is_Directory => False,
+                    Count_Trailing_Double_Star_Directory =>
+                      Count_Trailing_Double_Star_Directory,
+                    Case_Insensitive    => Case_Insensitive));
          end if;
       end;
    end Rule_Matches;
@@ -866,14 +1196,74 @@ package body Version.Ignore is
       end if;
 
       declare
-         Pattern : constant String := Text (First .. Last);
+         Pattern        : constant String := Text (First .. Last);
+         Contains_Slash : constant Boolean := Has_Slash (Pattern);
+         Plain_Pattern  : constant Boolean :=
+           (for all Ch of Pattern => Ch not in '\' | '*' | '?' | '[');
+         Required       : constant String :=
+           (if Plain_Pattern and then not Directory_Only and then not Contains_Slash
+            then ""
+            else Longest_Required_Literal (Pattern));
+         Fast_Kind      : Fast_Rule_Kind := General_Rule;
+         Fast_First     : Positive := Pattern'First;
+         Fast_Last      : Natural := Pattern'Last;
       begin
+         if not Anchored and then not Contains_Slash and then Plain_Pattern then
+            Fast_Kind := Exact_Component_Rule;
+         elsif Anchored and then not Contains_Slash and then Plain_Pattern then
+            Fast_Kind := Exact_Root_Component_Rule;
+         elsif not Anchored
+           and then not Contains_Slash
+           and then Pattern'Length > 1
+           and then Pattern (Pattern'First) = '*'
+           and then
+             (for all C of Pattern (Pattern'First + 1 .. Pattern'Last) =>
+                C not in '\' | '*' | '?' | '[')
+         then
+            Fast_Kind := Suffix_Component_Rule;
+            Fast_First := Pattern'First + 1;
+         elsif not Anchored
+           and then not Contains_Slash
+           and then Pattern'Length > 1
+           and then Pattern (Pattern'Last) = '*'
+           and then
+             (for all C of Pattern (Pattern'First .. Pattern'Last - 1) =>
+                C not in '\' | '*' | '?' | '[')
+         then
+            Fast_Kind := Prefix_Component_Rule;
+            Fast_Last := Pattern'Last - 1;
+         elsif Pattern'Length > 3
+           and then Pattern (Pattern'First .. Pattern'First + 2) = "**/"
+           and then
+             (for all C of Pattern (Pattern'First + 3 .. Pattern'Last) =>
+                C not in '\' | '/' | '*' | '?' | '[')
+         then
+            Fast_Kind := Exact_Component_Rule;
+            Fast_First := Pattern'First + 3;
+         end if;
+
+         if Fast_Kind /= General_Rule
+           and then Fast_Last - Fast_First + 1 > Max_Fast_Rule_Text
+         then
+            Fast_Kind := General_Rule;
+         end if;
+
          Rules.Rules.Append
            (Rule'
               (Base_Dir       => To_Unbounded_String (Base_Dir),
                Pattern        => To_Unbounded_String (Pattern),
                Source_Path    => To_Unbounded_String (Source_Path),
                Source_Pattern => To_Unbounded_String (Text),
+               Required_Literal => To_Unbounded_String (Required),
+               Fast_Text       =>
+                 [for I in 1 .. Max_Fast_Rule_Text =>
+                    (if Fast_Kind /= General_Rule
+                       and then I <= Fast_Last - Fast_First + 1
+                     then Pattern (Fast_First + I - 1)
+                     else Character'Val (0))],
+               Fast_Text_Length =>
+                 (if Fast_Kind = General_Rule then 0 else Fast_Last - Fast_First + 1),
+               Fast_Kind       => Fast_Kind,
                Source_Line    => Source_Line,
                Source_Kind    => Source_Kind,
                Precedence     => Precedence,
@@ -881,7 +1271,8 @@ package body Version.Ignore is
                Negated        => Negated,
                Directory_Only => Directory_Only,
                Anchored       => Anchored,
-               Contains_Slash => Has_Slash (Pattern)));
+               Contains_Slash => Contains_Slash,
+               Plain_Pattern  => Plain_Pattern));
       end;
    end Add_Rule;
 
@@ -1101,6 +1492,29 @@ package body Version.Ignore is
       Rules_Added := Natural (Builder.Rule_Set.Rules.Length - Initial_Count);
    end Add_Text;
 
+   procedure Build_Matching_Cache (Rules : in out Ignore_Rules);
+
+   procedure Build_Matching_Cache (Rules : in out Ignore_Rules) is
+   begin
+      Release (Rules.Matching_Rules);
+      if Rules.Rules.Is_Empty then
+         return;
+      end if;
+
+      declare
+         Items : Rule_Array
+           (Rules.Rules.First_Index .. Rules.Rules.Last_Index);
+      begin
+         for I in Items'Range loop
+            Items (I) := Rules.Rules.Element (I);
+         end loop;
+         Rules.Matching_Rules.Shared :=
+           new Shared_Rule_Array'
+             (Counter => <>,
+              Items   => new Rule_Array'(Items));
+      end;
+   end Build_Matching_Cache;
+
    function Finish (Builder : Rule_Set_Builder) return Ignore_Rules is
       Result  : Ignore_Rules := Builder.Rule_Set;
       Swapped : Boolean := True;
@@ -1129,6 +1543,7 @@ package body Version.Ignore is
       end Comes_After;
    begin
       if Result.Rules.Length < 2 then
+         Build_Matching_Cache (Result);
          return Result;
       end if;
 
@@ -1148,6 +1563,7 @@ package body Version.Ignore is
          end loop;
       end loop;
 
+      Build_Matching_Cache (Result);
       return Result;
    end Finish;
 
@@ -1156,8 +1572,11 @@ package body Version.Ignore is
       return Finish (Builder);
    end Snapshot;
 
+   function Is_Empty (Rules : Ignore_Rules) return Boolean is
+     (Rules.Rules.Is_Empty);
+
    function Decode_Config_Path_Value (Text : String) return String is
-      Value  : constant String := Version.Config.Trim (Text);
+      Value  : constant String := Trim (Text);
       Result : Unbounded_String;
       I      : Natural;
    begin
@@ -1615,7 +2034,7 @@ package body Version.Ignore is
 
       return Glob_Match
         (Normal_Pattern,
-         Version.Refs.Current_Branch_Name (Repo));
+         Version.Repository_Branch.Current_Name (Repo));
    exception
       when others =>
          return False;
@@ -1694,7 +2113,7 @@ package body Version.Ignore is
       while not Ada.Text_IO.End_Of_File (File) loop
          declare
             Text : constant String :=
-              Version.Config.Trim
+              Trim
                 (Strip_Config_Value_Comment (Ada.Text_IO.Get_Line (File)));
          begin
             if Text'Length = 0
@@ -1705,7 +2124,7 @@ package body Version.Ignore is
             elsif Text (Text'First) = '[' and then Text (Text'Last) = ']' then
                Current_Section :=
                  To_Unbounded_String
-                   (Version.Config.Trim
+                   (Trim
                       (Text (Text'First + 1 .. Text'Last - 1)));
             else
                declare
@@ -1723,7 +2142,7 @@ package body Version.Ignore is
                      declare
                         Key : constant String :=
                           Lower
-                            (Version.Config.Trim
+                            (Trim
                                (Text (Text'First .. Eq_Pos - 1)));
                         Raw_Value : constant String :=
                           Strip_Config_Value_Comment
@@ -1967,7 +2386,7 @@ package body Version.Ignore is
       while not Ada.Text_IO.End_Of_File (File) loop
          declare
             Text : constant String :=
-              Version.Config.Trim
+              Trim
                 (Strip_Config_Value_Comment (Ada.Text_IO.Get_Line (File)));
          begin
             if Text'Length = 0
@@ -1978,7 +2397,7 @@ package body Version.Ignore is
             elsif Text (Text'First) = '[' and then Text (Text'Last) = ']' then
                Current_Section :=
                  To_Unbounded_String
-                   (Version.Config.Trim
+                   (Trim
                       (Text (Text'First + 1 .. Text'Last - 1)));
             elsif Lower (To_String (Current_Section)) = "core"
               or else Include_Section_Applies
@@ -2002,7 +2421,7 @@ package body Version.Ignore is
                           Lower (To_String (Current_Section));
                         Key     : constant String :=
                           Lower
-                            (Version.Config.Trim
+                            (Trim
                                (Text (Text'First .. Eq_Pos - 1)));
                         Raw_Value : constant String :=
                           Strip_Config_Value_Comment
@@ -2244,7 +2663,7 @@ package body Version.Ignore is
    end Read_Core_Excludes_File_Config_Stack;
 
    function Config_Boolean_True (Text : String) return Boolean is
-      Value : constant String := Lower (Version.Config.Trim (Text));
+      Value : constant String := Lower (Trim (Text));
    begin
       return
         Value = "true"
@@ -2284,7 +2703,7 @@ package body Version.Ignore is
       while not Ada.Text_IO.End_Of_File (File) loop
          declare
             Text : constant String :=
-              Version.Config.Trim
+              Trim
                 (Strip_Config_Value_Comment (Ada.Text_IO.Get_Line (File)));
          begin
             if Text'Length = 0
@@ -2295,7 +2714,7 @@ package body Version.Ignore is
             elsif Text (Text'First) = '[' and then Text (Text'Last) = ']' then
                Current_Section :=
                  To_Unbounded_String
-                   (Version.Config.Trim
+                   (Trim
                       (Text (Text'First + 1 .. Text'Last - 1)));
             elsif Lower (To_String (Current_Section)) = "core"
               or else Include_Section_Applies
@@ -2319,7 +2738,7 @@ package body Version.Ignore is
                           Lower (To_String (Current_Section));
                         Key     : constant String :=
                           Lower
-                            (Version.Config.Trim
+                            (Trim
                                (Text (Text'First .. Eq_Pos - 1)));
                         Raw_Value : constant String :=
                           Strip_Config_Value_Comment
@@ -2343,7 +2762,7 @@ package body Version.Ignore is
                         end if;
                      end;
                   elsif Lower (To_String (Current_Section)) = "core"
-                    and then Lower (Version.Config.Trim (Text)) = "ignorecase"
+                    and then Lower (Trim (Text)) = "ignorecase"
                   then
                      Found := True;
                      Value := True;
@@ -2715,18 +3134,25 @@ package body Version.Ignore is
       return Result;
    end Load;
 
-   function Normalize_Query_Path_Text (Path : String) return String is
+   function Normalize_Query_Path_Text
+     (Path     : String;
+      Platform : Version.Platform.Platform_Kind) return String
+   is
    begin
-      if Version.Platform.Current = Version.Platform.Windows_Platform then
+      if Platform = Version.Platform.Windows_Platform then
          return Version.Files.Normalize_Separators (Path);
       else
          return Path;
       end if;
    end Normalize_Query_Path_Text;
 
-   function Normalize_Query_Path (Root : String; Path : String) return String is
-      Normal_Root : constant String := Normalize_Query_Path_Text (Root);
-      Normal_Path : constant String := Normalize_Query_Path_Text (Path);
+   function Normalize_Query_Path
+     (Root     : String;
+      Path     : String;
+      Platform : Version.Platform.Platform_Kind) return String
+   is
+      Normal_Root : constant String := Normalize_Query_Path_Text (Root, Platform);
+      Normal_Path : constant String := Normalize_Query_Path_Text (Path, Platform);
       Components  : String_Vectors.Vector;
       Result      : Unbounded_String;
       First       : Positive := Normal_Path'First;
@@ -2755,6 +3181,36 @@ package body Version.Ignore is
             First := Normal_Path'First + Normal_Root'Length + 1;
          end if;
       end if;
+
+      --  Tree walkers already supply normalized relative paths.  Recognize
+      --  that common form without constructing a component vector and an
+      --  unbounded result for every entry in the walk.
+      declare
+         Clean : Boolean := True;
+         Start : Positive := First;
+      begin
+         for Cursor in First .. Last loop
+            if Normal_Path (Cursor) = '/' then
+               if Cursor = Start
+                 or else Cursor = Last
+                 or else Normal_Path (Start .. Cursor - 1) = "."
+                 or else Normal_Path (Start .. Cursor - 1) = ".."
+               then
+                  Clean := False;
+                  exit;
+               end if;
+
+               Start := Cursor + 1;
+            end if;
+         end loop;
+
+         if Clean
+           and then Normal_Path (Start .. Last) /= "."
+           and then Normal_Path (Start .. Last) /= ".."
+         then
+            return Normal_Path (First .. Last);
+         end if;
+      end;
 
       I := First;
 
@@ -2833,14 +3289,16 @@ package body Version.Ignore is
                    Relative_Path                       => Boundary,
                    Is_Directory                        => True,
                    Count_Trailing_Double_Star_Directory => False,
-                   Case_Insensitive                    => Rules.Case_Insensitive))
+                   Case_Insensitive                    => Rules.Case_Insensitive,
+                   Base_Case_Insensitive               => Rules.Base_Case_Insensitive))
               and then Rule_Matches
                  (Item                                => Item,
                   Relative_Path                       => Relative_Path,
                   Is_Directory                        => Is_Directory,
                   Count_Trailing_Double_Star_Directory =>
                     Count_Trailing_Double_Star_Directory,
-                  Case_Insensitive                    => Rules.Case_Insensitive)
+                  Case_Insensitive                    => Rules.Case_Insensitive,
+                  Base_Case_Insensitive               => Rules.Base_Case_Insensitive)
             then
                return
                  (Has_Match   => True,
@@ -2862,17 +3320,74 @@ package body Version.Ignore is
      (Rules                               : Ignore_Rules;
       Relative_Path                       : String;
       Is_Directory                       : Boolean;
-      Count_Trailing_Double_Star_Directory : Boolean := True)
+      Count_Trailing_Double_Star_Directory : Boolean := True;
+      Parent_Decided                      : Boolean := False)
       return Boolean
    is
+      Target_First : Positive := Relative_Path'First;
+      function Matches (Items : Rule_Array) return Boolean;
+
+      function Matches (Items : Rule_Array) return Boolean is
+      begin
+         for I in reverse Items'Range loop
+            if Rule_Matches
+              (Item                                => Items (I),
+               Relative_Path                       => Relative_Path,
+               Is_Directory                        => Is_Directory,
+               Count_Trailing_Double_Star_Directory =>
+                 Count_Trailing_Double_Star_Directory,
+               Case_Insensitive                    => Rules.Case_Insensitive,
+               Base_Case_Insensitive               => Rules.Base_Case_Insensitive,
+               Target_First                        =>
+                 (if Parent_Decided then Target_First else 0))
+            then
+               return not Items (I).Negated;
+            end if;
+         end loop;
+         return False;
+      end Matches;
    begin
-      return
-        Match_Direct
-          (Rules                               => Rules,
-           Relative_Path                       => Relative_Path,
-           Is_Directory                       => Is_Directory,
-           Count_Trailing_Double_Star_Directory =>
-             Count_Trailing_Double_Star_Directory).Is_Ignored;
+      if Relative_Path'Length = 0 or else Is_Git_Internal_Path (Relative_Path) then
+         return False;
+      end if;
+
+      if Parent_Decided then
+         for I in reverse Relative_Path'Range loop
+            if Relative_Path (I) = '/' then
+               Target_First := I + 1;
+               exit;
+            end if;
+         end loop;
+      end if;
+
+      if Rules.Matching_Rules.Shared /= null then
+         return Matches (Rules.Matching_Rules.Shared.Items.all);
+      end if;
+
+      --  The hot traversal query only needs the decision.  Do not construct a
+      --  Match_Result and adjust its four unbounded provenance strings for
+      --  every path that reaches the walker.
+      for I in reverse Rules.Rules.First_Index .. Rules.Rules.Last_Index loop
+         declare
+            Item : Rule renames Rules.Rules.Constant_Reference (I).Element.all;
+         begin
+            if Rule_Matches
+              (Item                                => Item,
+               Relative_Path                       => Relative_Path,
+               Is_Directory                        => Is_Directory,
+               Count_Trailing_Double_Star_Directory =>
+                 Count_Trailing_Double_Star_Directory,
+               Case_Insensitive                    => Rules.Case_Insensitive,
+               Base_Case_Insensitive               => Rules.Base_Case_Insensitive,
+               Target_First                        =>
+                 (if Parent_Decided then Target_First else 0))
+            then
+               return not Item.Negated;
+            end if;
+         end;
+      end loop;
+
+      return False;
    end Is_Ignored_Direct;
 
    function Ignored_Parent_Match
@@ -2927,16 +3442,14 @@ package body Version.Ignore is
       return Match_Result
    is
       Normal_Path : constant String :=
-        Normalize_Query_Path (To_String (Rules.Root_Path), Relative_Path);
+        Normalize_Query_Path
+          (To_String (Rules.Root_Path), Relative_Path, Rules.Query_Platform);
       Normal_Boundary : constant String :=
-        Normalize_Query_Path (To_String (Rules.Root_Path), Boundary);
+        Normalize_Query_Path
+          (To_String (Rules.Root_Path), Boundary, Rules.Query_Platform);
       Result      : Match_Result;
    begin
       if Normal_Path'Length = 0 then
-         return Result;
-      end if;
-
-      if Is_Git_Internal_Path (Normal_Path) then
          return Result;
       end if;
 
@@ -2992,17 +3505,62 @@ package body Version.Ignore is
       Parent_Ignored : Boolean)
       return Boolean
    is
-      Normal_Path : constant String :=
-        Normalize_Query_Path (To_String (Rules.Root_Path), Relative_Path);
+      function Is_Clean_Relative_Query return Boolean;
+
+      function Is_Clean_Relative_Query return Boolean is
+         Start : Positive := Relative_Path'First;
+      begin
+         if Relative_Path'Length = 0
+           or else Rules.Query_Platform = Version.Platform.Windows_Platform
+           or else Relative_Path (Relative_Path'First) = '/'
+         then
+            return False;
+         end if;
+
+         for I in Relative_Path'Range loop
+            if Relative_Path (I) = '/' then
+               if I = Start
+                 or else Relative_Path (Start .. I - 1) = "."
+                 or else Relative_Path (Start .. I - 1) = ".."
+               then
+                  return False;
+               end if;
+               Start := I + 1;
+            end if;
+         end loop;
+
+         return
+           Start <= Relative_Path'Last
+           and then Relative_Path (Start .. Relative_Path'Last) /= "."
+           and then Relative_Path (Start .. Relative_Path'Last) /= "..";
+      end Is_Clean_Relative_Query;
    begin
-      --  As Match: what is in an ignored directory is ignored, and nothing
-      --  re-includes it; else the path's own rules decide.
-      if Normal_Path'Length = 0 or else Is_Git_Internal_Path (Normal_Path) then
-         return False;
-      elsif Parent_Ignored then
-         return True;
+      if Is_Clean_Relative_Query then
+         if Is_Git_Internal_Path (Relative_Path) then
+            return False;
+         elsif Parent_Ignored then
+            return True;
+         else
+            return Is_Ignored_Direct
+              (Rules, Relative_Path, Is_Directory, Parent_Decided => True);
+         end if;
       end if;
-      return Match_Direct (Rules => Rules, Relative_Path => Normal_Path, Is_Directory => Is_Directory).Is_Ignored;
+
+      declare
+         Normal_Path : constant String :=
+           Normalize_Query_Path
+             (To_String (Rules.Root_Path), Relative_Path, Rules.Query_Platform);
+      begin
+         --  As Match: what is in an ignored directory is ignored, and nothing
+         --  re-includes it; else the path's own rules decide.
+         if Normal_Path'Length = 0 or else Is_Git_Internal_Path (Normal_Path) then
+            return False;
+         elsif Parent_Ignored then
+            return True;
+         end if;
+         return Is_Ignored_Direct
+           (Rules, Normal_Path, Is_Directory, Parent_Decided => True);
+      end;
    end Is_Ignored_In;
 
    function Excludes_Directory
@@ -3012,18 +3570,19 @@ package body Version.Ignore is
       return Boolean
    is
       Normal_Dir : constant String :=
-        Normalize_Query_Path (To_String (Rules.Root_Path), Relative_Dir);
+        Normalize_Query_Path
+          (To_String (Rules.Root_Path), Relative_Dir, Rules.Query_Platform);
    begin
       if Parent_Ignored then
          return True;
       elsif Normal_Dir'Length = 0 or else Is_Git_Internal_Path (Normal_Dir) then
          return False;
       end if;
-      return Match_Direct
-        (Rules                               => Rules,
-         Relative_Path                       => Normal_Dir,
-         Is_Directory                        => True,
-         Count_Trailing_Double_Star_Directory => False).Is_Ignored;
+      return Is_Ignored_Direct
+        (Rules,
+         Normal_Dir,
+         Is_Directory                         => True,
+         Count_Trailing_Double_Star_Directory => False);
    end Excludes_Directory;
 
 end Version.Ignore;
