@@ -1,4 +1,4 @@
-with Ada.Containers.Indefinite_Vectors;
+with Difflib;
 with Ada.Containers.Vectors;
 with Ada.Strings.Unbounded;
 
@@ -31,19 +31,27 @@ package Version.Merge is
       Conflict_Style_Diff3,
       Conflict_Style_ZDiff3);
 
-   type Whitespace_Mode is
-     (Whitespace_Strict,
-      Whitespace_Ignore_Space_Change,
-      Whitespace_Ignore_All_Space,
-      Whitespace_Ignore_Space_At_EOL,
-      Whitespace_Ignore_CR_At_EOL);
+   --  The line diff itself lives in the difflib crate (the ported xdiff);
+   --  its types and operations keep the names they had here.
+   subtype Whitespace_Mode is Difflib.Whitespace_Mode;
+   function "=" (Left, Right : Whitespace_Mode) return Boolean renames Difflib."=";
+   function Whitespace_Strict return Whitespace_Mode renames Difflib.Whitespace_Strict;
+   function Whitespace_Ignore_Space_Change return Whitespace_Mode
+     renames Difflib.Whitespace_Ignore_Space_Change;
+   function Whitespace_Ignore_All_Space return Whitespace_Mode
+     renames Difflib.Whitespace_Ignore_All_Space;
+   function Whitespace_Ignore_Space_At_EOL return Whitespace_Mode
+     renames Difflib.Whitespace_Ignore_Space_At_EOL;
+   function Whitespace_Ignore_CR_At_EOL return Whitespace_Mode
+     renames Difflib.Whitespace_Ignore_CR_At_EOL;
 
-   type Diff_Algorithm is
-     (Diff_Algorithm_Default,
-      Diff_Algorithm_Myers,
-      Diff_Algorithm_Minimal,
-      Diff_Algorithm_Patience,
-      Diff_Algorithm_Histogram);
+   subtype Diff_Algorithm is Difflib.Diff_Algorithm;
+   function "=" (Left, Right : Diff_Algorithm) return Boolean renames Difflib."=";
+   function Diff_Algorithm_Default return Diff_Algorithm renames Difflib.Diff_Algorithm_Default;
+   function Diff_Algorithm_Myers return Diff_Algorithm renames Difflib.Diff_Algorithm_Myers;
+   function Diff_Algorithm_Minimal return Diff_Algorithm renames Difflib.Diff_Algorithm_Minimal;
+   function Diff_Algorithm_Patience return Diff_Algorithm renames Difflib.Diff_Algorithm_Patience;
+   function Diff_Algorithm_Histogram return Diff_Algorithm renames Difflib.Diff_Algorithm_Histogram;
 
    type Directory_Rename_Mode is
      (Directory_Renames_Disabled,
@@ -142,26 +150,19 @@ package Version.Merge is
    --  0-based half-open line ranges.  This is git's change script, as produced
    --  by the ported xdiff engine -- everything that diffs text in version goes
    --  through it, so hunks land exactly where git puts them.
-   type Text_Change is record
-      Old_First : Natural;
-      Old_After : Natural;
-      New_First : Natural;
-      New_After : Natural;
-   end record;
+   subtype Text_Change is Difflib.Text_Change;
 
-   package Text_Change_Vectors is new Ada.Containers.Vectors
-     (Index_Type => Natural, Element_Type => Text_Change);
+   package Text_Change_Vectors renames Difflib.Text_Change_Vectors;
 
    --  Indent_Heuristic is git's diff.indentHeuristic, which `git diff` turns on
    --  by default and the merge machinery leaves off.
    --  Lines of a text, each with its newline kept (an incomplete last line
    --  without one), and a line folded for comparison under a whitespace
    --  mode (git's xdl_recmatch as a normalisation).
-   package Line_Vectors is new Ada.Containers.Indefinite_Vectors
-     (Index_Type => Natural, Element_Type => String);
-   function Split_Lines (Text : String) return Line_Vectors.Vector;
+   package Line_Vectors renames Difflib.Line_Vectors;
+   function Split_Lines (Text : String) return Line_Vectors.Vector renames Difflib.Split_Lines;
    function Normalize_Line
-     (Line : String; Mode : Whitespace_Mode) return String;
+     (Line : String; Mode : Whitespace_Mode) return String renames Difflib.Normalize_Line;
 
    --  Whitespace folds lines for comparison the way git's -w/-b/--ignore-*
    --  flags do; the indent heuristic still measures the unfolded lines.
@@ -171,7 +172,7 @@ package Version.Merge is
       Algorithm        : Diff_Algorithm := Diff_Algorithm_Myers;
       Indent_Heuristic : Boolean := False;
       Whitespace       : Whitespace_Mode := Whitespace_Strict)
-      return Text_Change_Vectors.Vector;
+      return Text_Change_Vectors.Vector renames Difflib.Text_Changes;
 
    package Line_Match_Vectors is new Ada.Containers.Vectors
      (Index_Type => Positive, Element_Type => Natural);
