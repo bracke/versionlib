@@ -8,6 +8,24 @@ package Version.Repository is
 
    function Open return Repository_Handle;
 
+   --  The work tree that holds Path, a folder: Path itself or the nearest
+   --  folder above it with a repository, found as Open finds the current
+   --  folder's, or "" when there is none. It reads only file names, so a
+   --  program can ask it of every folder it shows.
+   --
+   --  @param Path An absolute folder path.
+   --  @return The work tree's root folder, or "".
+   function Work_Tree_Root_Of (Path : String) return String;
+
+   --  The repository whose work tree holds Path, as Open opens the current
+   --  folder's: for a program that works on folders other than its current
+   --  one.
+   --
+   --  @param Path An absolute folder path.
+   --  @return The repository.
+   --  @raise Ada.Directories.Name_Error When no work tree holds Path.
+   function Open_At (Path : String) return Repository_Handle;
+
    function Open_Git_Dir
      (Git_Dir : String) return Repository_Handle;
 

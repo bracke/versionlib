@@ -397,6 +397,50 @@ package body Version.Status.Tests is
          raise;
    end Untracked_File;
 
+   --  A repository other than the current folder's: found from a folder
+   --  inside its work tree and read there, with its ignored files, while
+   --  the current folder stays where it is.
+   procedure Status_Of_Another_Folder
+   (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      Root : constant String :=
+      Version.Temp_Fixture.Root
+         (Version.Temp_Fixture.Test_Case (T));
+      Sub  : constant String := Version.Test_Support.Join (Root, "sub");
+      Here : constant String := Ada.Directories.Current_Directory;
+   begin
+      Version.Git_Fixtures.Init_Repo_With_One_Commit (Root);
+      Ada.Directories.Create_Path (Sub);
+      Version.Test_Support.Write_Text_File
+        (Version.Test_Support.Join (Sub, "b.txt"), "new" & Character'Val (10));
+      Version.Test_Support.Write_Text_File
+        (Version.Test_Support.Join (Root, ".gitignore"), "*.log" & Character'Val (10));
+      Version.Test_Support.Write_Text_File
+        (Version.Test_Support.Join (Root, "x.log"), "log" & Character'Val (10));
+
+      Assert
+        (Ada.Directories.Full_Name (Version.Repository.Work_Tree_Root_Of (Sub)) = Ada.Directories.Full_Name (Root),
+         "a folder inside the work tree finds the work tree's root");
+      Assert
+        (Version.Repository.Work_Tree_Root_Of (Ada.Directories.Containing_Directory (Root)) = "",
+         "a folder outside any work tree finds none");
+
+      declare
+         Result : constant Version.Status.Status_Result :=
+           Version.Status.Status_Of (Version.Repository.Open_At (Sub), With_Ignored => True);
+      begin
+         Assert
+           (Has_Change (Result.Untracked, "sub/", Version.Status.New_File)
+              or else Has_Change (Result.Untracked, "sub/b.txt", Version.Status.New_File),
+            "the new file is untracked, under its folder");
+         Assert
+           (Has_Change (Result.Ignored, "x.log", Version.Status.Ignored_File),
+            "the ignored file is listed as ignored");
+         Assert (Result.Changes.Is_Empty and then Result.Staged.Is_Empty, "nothing else changed");
+      end;
+      Assert (Ada.Directories.Current_Directory = Here, "the current folder is left where it was");
+   end Status_Of_Another_Folder;
+
    procedure Deleted_Unstaged_File
    (T : in out AUnit.Test_Cases.Test_Case'Class)
    is
@@ -1240,6 +1284,9 @@ package body Version.Status.Tests is
 
       AUnit.Test_Cases.Registration.Register_Routine (T, Untracked_File'Access,
                         "Status: untracked file");
+
+      AUnit.Test_Cases.Registration.Register_Routine (T, Status_Of_Another_Folder'Access,
+                        "Status: of a repository other than the current folder's");
 
       AUnit.Test_Cases.Registration.Register_Routine (T, Deleted_Unstaged_File'Access,
                         "Status: deleted unstaged file");

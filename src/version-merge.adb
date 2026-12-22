@@ -254,7 +254,6 @@ package body Version.Merge is
       end loop;
    end Append_Line_Range;
 
-
    function Has_Directory_File_Conflict
      (Path          : String;
       Current_Items : Version.Objects.Tree_Entry_Vectors.Vector;

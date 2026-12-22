@@ -236,46 +236,50 @@ package body Version.Repository is
              (Version.Repository_Format.Read (Common)));
    end Open_Git_Dir;
 
-   function Open return Repository_Handle is
+   function Work_Tree_Root_Of (Path : String) return String is
       Current : Ada.Strings.Unbounded.Unbounded_String :=
-        Ada.Strings.Unbounded.To_Unbounded_String (Version.Files.Current_Directory);
+        Ada.Strings.Unbounded.To_Unbounded_String (Path);
    begin
       loop
          declare
             Current_Text : constant String := Ada.Strings.Unbounded.To_String (Current);
-            Git          : constant String := Resolve_Git_Dir (Current_Text);
+            Parent       : constant String := Parent_Of (Current_Text);
          begin
-            if Git'Length > 0 then
-               declare
-                  Common : constant String := Common_Dir_For (Git);
-               begin
-                  Version.Repository_Format.Require_Compatible
-                    (Git_Dir  => Common,
-                     Mutation => True);
-
-                  return
-                    (Root_Path_Value        => Ada.Strings.Unbounded.To_Unbounded_String (Current_Text),
-                     Git_Dir_Value          => Ada.Strings.Unbounded.To_Unbounded_String (Git),
-                     Common_Git_Dir_Value   => Ada.Strings.Unbounded.To_Unbounded_String (Common),
-                     Algorithm_Value        =>
-                       Version.Repository_Format.Algorithm
-                         (Version.Repository_Format.Read (Common)));
-               end;
+            if Resolve_Git_Dir (Current_Text)'Length > 0 then
+               return Current_Text;
+            elsif Parent = Current_Text then
+               return "";
             end if;
-
-            declare
-               Parent : constant String := Parent_Of (Current_Text);
-            begin
-               if Parent = Current_Text then
-                  raise Ada.Directories.Name_Error with
-                    Version.Availability.No_Repository;
-               end if;
-
-               Current := Ada.Strings.Unbounded.To_Unbounded_String (Parent);
-            end;
+            Current := Ada.Strings.Unbounded.To_Unbounded_String (Parent);
          end;
       end loop;
-   end Open;
+   end Work_Tree_Root_Of;
+
+   function Open_At (Path : String) return Repository_Handle is
+      Root : constant String := Work_Tree_Root_Of (Path);
+   begin
+      if Root'Length = 0 then
+         raise Ada.Directories.Name_Error with Version.Availability.No_Repository;
+      end if;
+      declare
+         Git    : constant String := Resolve_Git_Dir (Root);
+         Common : constant String := Common_Dir_For (Git);
+      begin
+         Version.Repository_Format.Require_Compatible
+           (Git_Dir  => Common,
+            Mutation => True);
+
+         return
+           (Root_Path_Value        => Ada.Strings.Unbounded.To_Unbounded_String (Root),
+            Git_Dir_Value          => Ada.Strings.Unbounded.To_Unbounded_String (Git),
+            Common_Git_Dir_Value   => Ada.Strings.Unbounded.To_Unbounded_String (Common),
+            Algorithm_Value        =>
+              Version.Repository_Format.Algorithm
+                (Version.Repository_Format.Read (Common)));
+      end;
+   end Open_At;
+
+   function Open return Repository_Handle is (Open_At (Version.Files.Current_Directory));
 
    function Root_Path
      (Repo : Repository_Handle)

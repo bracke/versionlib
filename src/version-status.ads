@@ -59,6 +59,21 @@ package Version.Status is
    --  --amend shows what the amended commit will contain relative to its
    --  parent.
 
+   --  The status of Repo's work tree, as Current_Status gives the current
+   --  folder's: for a program that shows the status of folders other than
+   --  its current one (a file manager marking changed files). It writes
+   --  nothing and modifies no repository file. Paths are relative to the
+   --  work tree's root, with '/' between names.
+   --
+   --  @param Repo The repository (Version.Repository.Open_At).
+   --  @param With_Ignored Whether to list the ignored paths too (an ignored
+   --  folder whole, as git status --ignored does).
+   --  @return The changes, staged changes, untracked, ignored and conflicted paths.
+   function Status_Of
+     (Repo         : Version.Repository.Repository_Handle;
+      With_Ignored : Boolean := False)
+      return Status_Result;
+
    function Current_Status
      (Pathspecs     : Version.Pathspec.Pathspec_Vectors.Vector;
       All_Untracked : Boolean := False)

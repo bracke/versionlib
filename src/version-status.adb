@@ -1714,14 +1714,15 @@ package body Version.Status is
       end;
    end Load_Head_Tree;
 
-   function Current_Status
-     (All_Untracked : Boolean := False;
-      Use_Base      : Boolean := False;
-      Base_Commit   : String := "") return Status_Result
+   --  Current_Status's analysis, of Repo.
+   function Repository_Status
+     (Repo          : Version.Repository.Repository_Handle;
+      All_Untracked : Boolean;
+      Use_Base      : Boolean;
+      Base_Commit   : String) return Status_Result
    is
       Scope : Version.Objects.Lookup_Scope;
       pragma Unreferenced (Scope);
-      Repo          : Version.Repository.Repository_Handle;
       Commit        : Unbounded_String;
       Head_Entries  : Version.Objects.Tree_Entry_Vectors.Vector;
       Index_Entries : Version.Staging.Index_Entry_Vectors.Vector;
@@ -1732,7 +1733,6 @@ package body Version.Status is
       Ref_Cache     : Version.Ref_Cache.Ref_Cache;
       Tree_Cache    : Version.Tree_Cache.Tree_Cache;
    begin
-      Repo := Version.Repository.Open;
       Commit :=
         To_Unbounded_String
           (if Use_Base then Base_Commit
@@ -1773,7 +1773,44 @@ package body Version.Status is
       Sort_Changes (Result.Conflicted);
 
       return Result;
-   end Current_Status;
+   end Repository_Status;
+
+   function Current_Status
+     (All_Untracked : Boolean := False;
+      Use_Base      : Boolean := False;
+      Base_Commit   : String := "") return Status_Result is
+     (Repository_Status (Version.Repository.Open, All_Untracked, Use_Base, Base_Commit));
+
+   function Status_Of
+     (Repo         : Version.Repository.Repository_Handle;
+      With_Ignored : Boolean := False)
+      return Status_Result
+   is
+      Result : Status_Result :=
+        Repository_Status (Repo, All_Untracked => False, Use_Base => False, Base_Commit => "");
+   begin
+      if With_Ignored then
+         declare
+            Scope         : Version.Objects.Lookup_Scope;
+            pragma Unreferenced (Scope);
+            Empty         : Version.Pathspec.Pathspec_Vectors.Vector;
+            Index_Entries : constant Version.Staging.Index_Entry_Vectors.Vector := Version.Staging.Load (Repo);
+            Ignore_Rules  : constant Version.Ignore.Ignore_Rules := Version.Ignore.Load (Repo);
+         begin
+            Result.Ignored :=
+              Build_Ignored
+                (Index_Entries   => Index_Entries,
+                 Working_Files   =>
+                   Version.Working_Tree.Scan_Ignored_Paths (Repo, Ignore_Rules, Index_Entries),
+                 Ignore_Rules    => Ignore_Rules,
+                 Repo            => Repo,
+                 Pathspecs       => Empty,
+                 All_Untracked   => False);
+            Sort_Changes (Result.Ignored);
+         end;
+      end if;
+      return Result;
+   end Status_Of;
 
    function Filter_Result
      (Result    : Status_Result;
